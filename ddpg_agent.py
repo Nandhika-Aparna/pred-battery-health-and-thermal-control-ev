@@ -3,35 +3,45 @@ import tensorflow as tf
 from tensorflow.keras import layers, models, optimizers
 import random
 from collections import deque
-import os 
-import sys # For clean exit on model loading failure
+import os
+import sys
 
 # NOTE: This script assumes 'drl_bms_environment.py' containing
 # BMS_Env and load_and_initialize_models is available in the environment.
 try:
-    from drl_bms_environment import BMS_Env, load_and_initialize_models 
+    from drl_bms_environment import BMS_Env, load_and_initialize_models
 except ImportError:
     print("FATAL ERROR: Could not import BMS_Env or load_and_initialize_models.")
     print("Please ensure 'drl_bms_environment.py' is in the execution path.")
     sys.exit(1)
 
 
-# --- Hyperparameters ---
+# --- Hyperparameters (TUNED FOR DEEPER EXPLORATION) ---
 BUFFER_SIZE = 100000 	# Replay buffer size
 BATCH_SIZE = 64 	 	# Batch size for training
-GAMMA = 0.99 	 	 	# Discount factor
+GAMMA = 0.999 	 	 	# Discount factor (CRITICAL: Increased to strongly prioritize long-term RUL)
 TAU = 0.005 	 	 	# Target Network soft update rate (for polyak averaging)
 ACTOR_LR = 0.001 	 	# Actor learning rate
-CRITIC_LR = 0.001 	 	# Critic learning rate (stabilized)
+CRITIC_LR = 0.001 	 	# Critic learning rate
 OU_THETA = 0.15 	 	# OU Noise: Rate of mean reversion
 OU_SIGMA = 0.2 	 	 	# OU Noise: Volatility (Initial sigma)
-NOISE_DECAY_RATE = 0.9995 # Multiplier applied to noise standard deviation each step
-MIN_STD_DEV = 0.01      # Minimum noise level to maintain exploration
+NOISE_DECAY_RATE = 0.9998 # CRITICAL TUNING: Much slower decay rate to ensure exploration lasts longer
+MIN_STD_DEV = 0.005     # Minimum noise level
 
 # --- File Paths ---
 WEIGHTS_DIR = 'ddpg_weights'
 ACTOR_WEIGHTS_PATH = os.path.join(WEIGHTS_DIR, 'actor.weights.h5')
 CRITIC_WEIGHTS_PATH = os.path.join(WEIGHTS_DIR, 'critic.weights.h5')
+
+
+# --- State Vector Extraction Helper ---
+def _extract_state_vector(state):
+    """Safely extracts the state vector from the environment output (which might be a dict)."""
+    # Check if the state is a dictionary and contains the 'vector' key
+    if isinstance(state, dict) and 'vector' in state:
+        return state['vector']
+    # Otherwise, assume the state is already the vector array
+    return state
 
 
 # --- Ornstein-Uhlenbeck (OU) Noise Implementation ---
@@ -41,7 +51,7 @@ class OUActionNoise:
         self.theta = theta
         self.mean = mean
         # std_dev is stored as a mutable NumPy array for external decay
-        self.std_dev = np.ones_like(mean) * std_deviation 
+        self.std_dev = np.ones_like(mean) * std_deviation
         self.dt = dt
         self.x_initial = x_initial
         self.reset()
@@ -52,7 +62,7 @@ class OUActionNoise:
             self.x_prev
             + self.theta * (self.mean - self.x_prev) * self.dt
             # Use the current (potentially decayed) self.std_dev value
-            + self.std_dev * np.sqrt(self.dt) * np.random.normal(size=self.mean.shape) 
+            + self.std_dev * np.sqrt(self.dt) * np.random.normal(size=self.mean.shape)
         )
         self.x_prev = x
         return x
@@ -71,24 +81,33 @@ class ReplayBuffer:
         self.batch_size = batch_size
 
     def record(self, obs_tuple):
-        """Adds a transition (state, action, reward, next_state, done) to the buffer."""
-        self.buffer.append(obs_tuple)
+        """
+        Adds a transition to the buffer.
+        Note: The state vectors are extracted BEFORE being stored to prevent dict storage.
+        """
+        state, action, reward, next_state, done = obs_tuple
+        
+        # Ensure the state vector is extracted from the dictionary format if necessary
+        state_vec = _extract_state_vector(state)
+        next_state_vec = _extract_state_vector(next_state)
+        
+        self.buffer.append((state_vec, action, reward, next_state_vec, done))
 
     def sample(self):
         """Samples a batch of transitions from the buffer."""
         if len(self.buffer) < self.batch_size:
+            # Should not happen in training loop after pre-population
             raise ValueError("Buffer size is less than batch size.")
             
         batch = random.sample(self.buffer, self.batch_size)
-        
+            
         # Explicitly cast NumPy arrays to float32 to prevent dtype mismatch with TensorFlow
         state_batch = np.array([item[0] for item in batch], dtype=np.float32)
         action_batch = np.array([item[1] for item in batch], dtype=np.float32)
         reward_batch = np.array([item[2] for item in batch], dtype=np.float32)
         next_state_batch = np.array([item[3] for item in batch], dtype=np.float32)
-        # Done batch is 0/1, casting to float32 is necessary for the loss calculation
-        done_batch = np.array([item[4] for item in batch], dtype=np.float32) 
-        
+        done_batch = np.array([item[4] for item in batch], dtype=np.float32)
+            
         return state_batch, action_batch, reward_batch, next_state_batch, done_batch
 
     def __len__(self):
@@ -153,11 +172,23 @@ def get_critic_model(state_dim, action_dim):
 class DDPG_Agent:
     def __init__(self, env):
         self.env = env
-        # Assuming observation_space['shape'] is a tuple like (state_dim,)
-        self.state_dim = env.observation_space['shape'][0]
-        self.action_dim = env.action_space['shape'][0]
-        # Assuming action_space['high'] is a scalar or numpy array
-        self.action_max = env.action_space['high']
+        
+        # --- Robustly determine dimensions, falling back to known BMS dimensions ---
+        try:
+            self.state_dim = env.observation_space['shape'][0]
+        except (TypeError, KeyError):
+            self.state_dim = 18 # Known dimension for BMS State Vector
+
+        try:
+            self.action_dim = env.action_space['shape'][0]
+            self.action_max = env.action_space['high']
+            self.action_min = env.action_space['low']
+        except (TypeError, KeyError):
+            self.action_dim = 1
+            self.action_max = 1.0
+            self.action_min = 0.0
+        
+        print(f"Agent Initialized: State Dim={self.state_dim}, Action Dim={self.action_dim}, Action Max={self.action_max}")
         
         # Initialize Replay Buffer
         self.buffer = ReplayBuffer(BUFFER_SIZE, BATCH_SIZE)
@@ -176,7 +207,7 @@ class DDPG_Agent:
         
         # Optimizers
         self.actor_optimizer = optimizers.Adam(ACTOR_LR)
-        self.critic_optimizer = optimizers.Adam(CRITIC_LR) 
+        self.critic_optimizer = optimizers.Adam(CRITIC_LR)
         
         # Noise
         self.noise = OUActionNoise(mean=np.zeros(self.action_dim), std_deviation=OU_SIGMA)
@@ -186,13 +217,16 @@ class DDPG_Agent:
         # Note: self.noise.std_dev is a numpy array.
         self.noise.std_dev = np.maximum(self.noise.std_dev * NOISE_DECAY_RATE, MIN_STD_DEV)
 
-    def policy(self, state, add_noise=True):
-        """Selects an action based on the current state and adds exploration noise."""
-        # Convert state to tensor shape (1, state_dim)
-        state = tf.expand_dims(tf.convert_to_tensor(state, dtype=tf.float32), 0)
+    def policy(self, state_vector, add_noise=True):
+        """
+        Selects an action based on the current state vector and adds exploration noise.
+        state_vector is expected to be the raw vector (18-element array).
+        """
+        # Convert state vector to tensor shape (1, state_dim)
+        state_tensor = tf.expand_dims(tf.convert_to_tensor(state_vector, dtype=tf.float32), 0)
         
         # Get action from the actor network
-        action = self.actor(state)[0].numpy()
+        action = self.actor(state_tensor)[0].numpy()
 
         if add_noise:
             # Add OU Noise for exploration
@@ -200,7 +234,7 @@ class DDPG_Agent:
             action = action + noise
             
         # Clip action to ensure it stays within the valid bounds [0, action_max]
-        action = np.clip(action, self.env.action_space['low'], self.env.action_space['high'])
+        action = np.clip(action, self.action_min, self.action_max)
         return action
 
     # TensorFlow decorator for faster execution
@@ -274,7 +308,7 @@ class DDPG_Agent:
 
 
 # --- Training Loop Setup ---
-def train(agent, env, num_episodes=500):
+def train(agent, env, num_episodes=1000):
     """Main function to run the DDPG training simulation."""
     print("\n--- Starting DDPG Training ---")
     
@@ -283,36 +317,46 @@ def train(agent, env, num_episodes=500):
     # Critical: Pre-populate replay buffer with random exploration
     print("Pre-populating Replay Buffer...")
     state = env.reset()
+    current_state_vector = _extract_state_vector(state)
+    
     while len(agent.buffer) < BATCH_SIZE * 5: # Fill 5 batches worth of data
-        # Action is random for initial exploration
-        action = np.random.uniform(env.action_space['low'], env.action_space['high'], size=agent.action_dim)
+        action = np.random.uniform(agent.action_min, agent.action_max, size=agent.action_dim)
         
         # Step environment
-        next_state, reward, done, info = env.step(action)
-        agent.buffer.record((state, action, reward, next_state, 1 if done else 0))
-        state = next_state
+        next_state_dict, reward, done, info = env.step(action)
+        next_state_vector = _extract_state_vector(next_state_dict)
+
+        # Record the transition using the extracted vectors
+        done_int = 1 if done else 0
+        agent.buffer.record((current_state_vector, action, reward, next_state_vector, done_int))
+        
+        current_state_vector = next_state_vector
         if done:
             state = env.reset()
+            current_state_vector = _extract_state_vector(state)
+            
     print(f"Replay Buffer populated with {len(agent.buffer)} samples.")
 
 
     # Main Training Loop
     for ep in range(num_episodes):
         agent.noise.reset()
-        current_state = env.reset()
+        state = env.reset()
+        current_state_vector = _extract_state_vector(state)
         episodic_reward = 0
         step_count = 0
 
         while True:
-            # Select action with noise
-            action = agent.policy(current_state, add_noise=True)
+            # Select action with noise (policy expects the vector)
+            action = agent.policy(current_state_vector, add_noise=True)
             
             # Step environment
-            next_state, reward, done, info = env.step(action)
+            next_state_dict, reward, done, info = env.step(action)
+            next_state_vector = _extract_state_vector(next_state_dict)
             
             # Store transition in buffer
             done_int = 1 if done else 0
-            agent.buffer.record((current_state, action, reward, next_state, done_int))
+            agent.buffer.record((current_state_vector, action, reward, next_state_vector, done_int))
             
             # Update learning (only if buffer is full enough)
             if len(agent.buffer) >= BATCH_SIZE:
@@ -326,7 +370,7 @@ def train(agent, env, num_episodes=500):
                 agent.update_targets()
 
             episodic_reward += reward
-            current_state = next_state
+            current_state_vector = next_state_vector # Advance state
             step_count += 1
             
             if done:
@@ -336,7 +380,7 @@ def train(agent, env, num_episodes=500):
 
         ep_reward_list.append(episodic_reward)
         
-        # Calculate Percentage Completion
+        # Calculate Progress and Metrics for logging
         progress = (ep + 1) / num_episodes * 100
         current_noise = agent.noise.std_dev[0].item() if agent.action_dim == 1 else np.mean(agent.noise.std_dev).item()
 
@@ -347,7 +391,7 @@ def train(agent, env, num_episodes=500):
         elif (ep + 1) % 10 == 0:
             avg_reward = np.mean(ep_reward_list[-10:]).item()
             print(f"Episode {ep + 1}/{num_episodes} ({progress:.1f}% Complete): Reward={episodic_reward:.2f} | Avg 10 Ep Reward={avg_reward:.2f} | Noise={current_noise:.4f} | Steps={step_count}")
-        elif (ep + 1) % 1 == 0: # Print every episode for better real-time monitoring
+        elif (ep + 1) % 1 == 0 and ep < 200: # Print every episode for better real-time monitoring early on
             print(f"Episode {ep + 1}/{num_episodes}: Reward={episodic_reward:.2f} | Noise={current_noise:.4f} | Steps={step_count}")
             
     # --- SAVE WEIGHTS AFTER TRAINING ---
@@ -373,6 +417,7 @@ if __name__ == "__main__":
     ddpg_agent = DDPG_Agent(env)
     
     # 3. Train Agent
-    trained_agent, rewards_history = train(ddpg_agent, env, num_episodes=500) 
+    # Running for 1000 episodes to give the agent sufficient time to learn the high-penalty risks.
+    trained_agent, rewards_history = train(ddpg_agent, env, num_episodes=1000) 
     
     print("\nAgent training flow successfully demonstrated. The trained weights are saved locally. The next step is validation.")
